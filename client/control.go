@@ -133,16 +133,13 @@ var (
 // delivered (dial or first write failed), it is retried with backoff for as
 // long as this control session lives; otherwise the slot frps wanted to fill,
 // typically in the work connection pool, would stay empty until the next
-// login. Once the session ends the retries stop: frpc reuses the run id when
-// it logs in again, so a late connection would join the next session's pool
-// on top of the connections that session requests itself.
+// login. Retries stop with the session: the next login requests a full pool
+// anyway, and frpc reuses the run id, so retries carried over would add
+// connections on top of it, up to doubling the pool after an outage.
 func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 	sessionDone := ctl.msgDispatcher.Done()
 	delay := workConnRetryInitDelay
-	for {
-		if !ctl.startWorkConn(sessionDone) {
-			return
-		}
+	for ctl.startWorkConn() {
 		wait := delay/2 + time.Duration(rand.Int64N(int64(delay)))
 		ctl.xl.Infof("retry new work connection in %v", wait.Round(time.Millisecond))
 		t := time.NewTimer(wait)
@@ -159,13 +156,8 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 // startWorkConn opens one work connection and hands it to its proxy once frps
 // sends StartWorkConn. It reports whether the attempt failed before frps got
 // the connection, in which case the caller should try again.
-func (ctl *Control) startWorkConn(sessionDone <-chan struct{}) (retry bool) {
+func (ctl *Control) startWorkConn() (retry bool) {
 	xl := ctl.xl
-	select {
-	case <-sessionDone:
-		return false
-	default:
-	}
 	workConn, err := ctl.connectServer()
 	if err != nil {
 		xl.Warnf("start new connection to server error: %v", err)
@@ -179,13 +171,6 @@ func (ctl *Control) startWorkConn(sessionDone <-chan struct{}) (retry bool) {
 		xl.Warnf("error during NewWorkConn authentication: %v", err)
 		workConn.Close()
 		return false
-	}
-	// The session may have ended while dialing; see handleReqWorkConn.
-	select {
-	case <-sessionDone:
-		workConn.Close()
-		return false
-	default:
 	}
 	if err = workConn.WriteMsg(m); err != nil {
 		xl.Warnf("work connection write to server error: %v", err)

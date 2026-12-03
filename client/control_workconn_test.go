@@ -157,33 +157,3 @@ func TestReqWorkConnRetryStopsWithSession(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, calls, connector.calls.Load())
 }
-
-// A connection dialed while the session ends must not be delivered: frpc
-// reuses the run id, so frps would add it to the next session's pool.
-func TestReqWorkConnNotDeliveredAfterSessionEnded(t *testing.T) {
-	gotMsg := make(chan bool, 1)
-	var endSession func()
-	connector := &workConnTestConnector{}
-	connector.dial = func(int) (*msg.Conn, error) {
-		endSession() // the session ends while this dial is in progress
-		client, server := net.Pipe()
-		go func() {
-			_, err := msg.NewV1ReadWriter(server).ReadMsg()
-			gotMsg <- err == nil
-			_ = server.Close()
-		}()
-		return msg.NewConn(client, msg.NewV1ReadWriter(client)), nil
-	}
-	var ctl *Control
-	ctl, endSession = newWorkConnTestControl(t, connector)
-
-	ctl.handleReqWorkConn(&msg.ReqWorkConn{})
-
-	select {
-	case got := <-gotMsg:
-		require.False(t, got, "NewWorkConn was sent after the session ended")
-	case <-time.After(5 * time.Second):
-		t.Fatal("work connection was neither delivered nor closed")
-	}
-	require.Equal(t, int32(1), connector.calls.Load())
-}

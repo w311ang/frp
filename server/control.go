@@ -501,12 +501,12 @@ type Control struct {
 	xl            *xlog.Logger
 	ctx           context.Context
 	doneCh        chan struct{}
+	serverMetrics metrics.ServerMetrics
 
 	// quick breaks of pooled work connections, see replacementDelay
 	quickBreakMu   sync.Mutex
 	quickBreaks    int
 	lastQuickBreak time.Time
-	serverMetrics metrics.ServerMetrics
 }
 
 func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, error) {
