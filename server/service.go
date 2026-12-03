@@ -223,7 +223,19 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	// Listen for accepting connections from client.
 	address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.BindPort))
-	ln, err := net.Listen("tcp", address)
+	// Since Go 1.23, SetKeepAlivePeriod (used by the muxer below) only sets
+	// the idle time; the probe interval stays at Go's 15s default, so a
+	// silently dropped peer took idle + 9*15s to be noticed. Use the
+	// configured period as the probe interval too, like Go did before.
+	var lc net.ListenConfig
+	if keepAlive := time.Duration(cfg.Transport.TCPKeepAlive) * time.Second; keepAlive > 0 {
+		lc.KeepAliveConfig = net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     keepAlive,
+			Interval: keepAlive,
+		}
+	}
+	ln, err := lc.Listen(context.Background(), "tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("create server listener error, %v", err)
 	}
