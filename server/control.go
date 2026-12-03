@@ -327,14 +327,28 @@ func (cm *ControlManager) RegisterWorkConn(ctl *Control, conn *proxy.WorkConn) e
 		return fmt.Errorf("client control for run id [%s] is not running", ctl.runID)
 	}
 
+	// Watch the connection while it is idle in the pool. Start before pushing
+	// it, so GetWorkConn can never pop a connection whose watcher has not
+	// started yet.
+	conn.StartIdleWatch(ctl.onPooledWorkConnBroken)
 	select {
 	case ctl.workConnCh <- conn:
 		ctl.xl.Debugf("new work connection registered")
 		return nil
 	default:
+		conn.StopIdleWatch()
 		ctl.xl.Debugf("work connection pool is full, discarding")
 		return fmt.Errorf("work connection pool is full, discarding")
 	}
+}
+
+// onPooledWorkConnBroken is called by the idle watcher when a pooled work
+// connection breaks while waiting in the pool. Ask frpc for a replacement at
+// once so the pool stays full. It must not take ctl locks: it may run while
+// RegisterWorkConn holds lifecycleMu and waits for the watcher to exit.
+func (ctl *Control) onPooledWorkConnBroken() {
+	ctl.xl.Infof("pooled work connection broken while idle, requesting a replacement")
+	_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
 }
 
 func (cm *ControlManager) Close() error {
@@ -456,9 +470,16 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		)
 	}
 	poolCount := int(effectivePoolCount)
+	// Broken pooled connections keep their slot until they are popped and
+	// discarded, while their replacements are already on the way. Leave room
+	// for both so replacements are not rejected as "pool is full".
+	workConnChCap := poolCount + workConnPoolCapacityOffset
+	if poolCount <= math.MaxInt-workConnChCap {
+		workConnChCap += poolCount
+	}
 	ctl := &Control{
 		sessionCtx:    sessionCtx,
-		workConnCh:    make(chan *proxy.WorkConn, poolCount+workConnPoolCapacityOffset),
+		workConnCh:    make(chan *proxy.WorkConn, workConnChCap),
 		proxies:       make(map[string]proxy.Proxy),
 		poolCount:     poolCount,
 		portsUsedNum:  0,
@@ -610,32 +631,59 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 	}()
 
 	var ok bool
-	// get a work connection from the pool
-	select {
-	case workConn, ok = <-ctl.workConnCh:
-		if !ok {
-			err = pkgerr.ErrCtlClosed
-			return
+	// usable stops the idle watcher of a popped connection. A connection the
+	// watcher found broken was already closed by the watcher and is skipped;
+	// its replacement was already requested when it broke, so no extra
+	// ReqWorkConn is sent for it.
+	usable := func(wc *proxy.WorkConn) bool {
+		if wc.StopIdleWatch() {
+			return true
 		}
-		xl.Debugf("get work connection from pool")
-	default:
+		xl.Debugf("discard broken pooled work connection")
+		return false
+	}
+
+	// get a work connection from the pool, skipping broken ones
+	for {
+		select {
+		case workConn, ok = <-ctl.workConnCh:
+			if !ok {
+				err = pkgerr.ErrCtlClosed
+				return
+			}
+			if !usable(workConn) {
+				continue
+			}
+			xl.Debugf("get work connection from pool")
+		default:
+		}
+		break
+	}
+
+	if workConn == nil || workConn.IsDead() {
+		workConn = nil
 		// no work connections available in the poll, send message to frpc to get more
 		if err := ctl.msgDispatcher.Send(&msg.ReqWorkConn{}); err != nil {
 			return nil, fmt.Errorf("control is already closed")
 		}
 
-		select {
-		case workConn, ok = <-ctl.workConnCh:
-			if !ok {
-				err = pkgerr.ErrCtlClosed
-				xl.Warnf("no work connections available, %v", err)
-				return
+		timeout := time.After(time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second)
+		for workConn == nil {
+			select {
+			case workConn, ok = <-ctl.workConnCh:
+				if !ok {
+					err = pkgerr.ErrCtlClosed
+					xl.Warnf("no work connections available, %v", err)
+					return nil, err
+				}
+				if !usable(workConn) {
+					workConn = nil
+				}
+			case <-timeout:
+				err = fmt.Errorf("timeout trying to get work connection")
+				xl.Warnf("%v", err)
+				return nil, err
 			}
-
-		case <-time.After(time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second):
-			err = fmt.Errorf("timeout trying to get work connection")
-			xl.Warnf("%v", err)
-			return
 		}
 	}
 
@@ -712,7 +760,10 @@ func (ctl *Control) worker() {
 	ctl.mu.Lock()
 	close(ctl.workConnCh)
 	for workConn := range ctl.workConnCh {
-		workConn.Close()
+		// A connection found broken was already closed by its watcher.
+		if workConn.StopIdleWatch() {
+			workConn.Close()
+		}
 	}
 	proxies := ctl.proxies
 	ctl.proxies = make(map[string]proxy.Proxy)

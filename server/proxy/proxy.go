@@ -48,6 +48,13 @@ func RegisterProxyFactory(proxyConfType reflect.Type, factory func(*BaseProxy) P
 
 type WorkConn struct {
 	conn *msg.Conn
+
+	// idle watcher state, see workconn_watch.go
+	watchMu   sync.Mutex
+	watching  bool
+	stopping  bool
+	dead      bool
+	watchDone chan struct{}
 }
 
 func NewWorkConn(conn *msg.Conn) *WorkConn {
