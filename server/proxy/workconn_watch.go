@@ -33,7 +33,12 @@ import (
 //
 // The watcher works on the outermost connection, so it is independent of the
 // transport wrapping (plain TCP, TLS, tcp mux stream, QUIC stream, ...).
-func (c *WorkConn) StartIdleWatch(onDead func()) {
+//
+// onDead gets how long the connection had been watched, so the owner can tell
+// connections that break right after joining the pool. It runs before
+// StopIdleWatch returns and must not block.
+func (c *WorkConn) StartIdleWatch(onDead func(watched time.Duration)) {
+	start := time.Now()
 	c.watchMu.Lock()
 	if c.watching || c.dead {
 		c.watchMu.Unlock()
@@ -63,7 +68,7 @@ func (c *WorkConn) StartIdleWatch(onDead func()) {
 		// If StopIdleWatch is already waiting, it reports the connection as
 		// dead and the caller discards it; a replacement is still needed.
 		if onDead != nil {
-			onDead()
+			onDead(time.Since(start))
 		}
 	}()
 }

@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
 	"sync/atomic"
 	"time"
@@ -121,12 +122,54 @@ func (ctl *Control) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn,
 	ctl.pm.SetInWorkConnCallback(cb)
 }
 
+// Retry delays for a work connection that could not be delivered to frps.
+// Variables so tests can shorten them.
+var (
+	workConnRetryInitDelay = time.Second
+	workConnRetryMaxDelay  = 20 * time.Second
+)
+
+// handleReqWorkConn opens the work connection frps asked for. If it cannot be
+// delivered (dial or first write failed), it is retried with backoff for as
+// long as this control session lives; otherwise the slot frps wanted to fill,
+// typically in the work connection pool, would stay empty until the next
+// login. Once the session ends the retries stop: frpc reuses the run id when
+// it logs in again, so a late connection would join the next session's pool
+// on top of the connections that session requests itself.
 func (ctl *Control) handleReqWorkConn(_ msg.Message) {
+	sessionDone := ctl.msgDispatcher.Done()
+	delay := workConnRetryInitDelay
+	for {
+		if !ctl.startWorkConn(sessionDone) {
+			return
+		}
+		wait := delay/2 + time.Duration(rand.Int64N(int64(delay)))
+		ctl.xl.Infof("retry new work connection in %v", wait.Round(time.Millisecond))
+		t := time.NewTimer(wait)
+		select {
+		case <-sessionDone:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		delay = min(delay*2, workConnRetryMaxDelay)
+	}
+}
+
+// startWorkConn opens one work connection and hands it to its proxy once frps
+// sends StartWorkConn. It reports whether the attempt failed before frps got
+// the connection, in which case the caller should try again.
+func (ctl *Control) startWorkConn(sessionDone <-chan struct{}) (retry bool) {
 	xl := ctl.xl
+	select {
+	case <-sessionDone:
+		return false
+	default:
+	}
 	workConn, err := ctl.connectServer()
 	if err != nil {
 		xl.Warnf("start new connection to server error: %v", err)
-		return
+		return true
 	}
 
 	m := &msg.NewWorkConn{
@@ -135,30 +178,40 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 	if err = ctl.sessionCtx.Auth.Setter.SetNewWorkConn(m); err != nil {
 		xl.Warnf("error during NewWorkConn authentication: %v", err)
 		workConn.Close()
-		return
+		return false
+	}
+	// The session may have ended while dialing; see handleReqWorkConn.
+	select {
+	case <-sessionDone:
+		workConn.Close()
+		return false
+	default:
 	}
 	if err = workConn.WriteMsg(m); err != nil {
 		xl.Warnf("work connection write to server error: %v", err)
 		workConn.Close()
-		return
+		return true
 	}
 
+	// From here on frps owns the connection: if it closes it (pool full, or
+	// the connection broke while pooled) frps decides about a replacement.
 	var startMsg msg.StartWorkConn
 	if err = workConn.ReadMsgInto(&startMsg); err != nil {
 		xl.Tracef("work connection closed before response StartWorkConn message: %v", err)
 		workConn.Close()
-		return
+		return false
 	}
 	if startMsg.Error != "" {
 		xl.Errorf("StartWorkConn contains error: %s", startMsg.Error)
 		workConn.Close()
-		return
+		return false
 	}
 
 	startMsg.ProxyName = naming.StripUserPrefix(ctl.sessionCtx.Common.User, startMsg.ProxyName)
 
 	// dispatch this work connection to related proxy
 	ctl.pm.HandleWorkConn(startMsg.ProxyName, workConn, &startMsg)
+	return false
 }
 
 func (ctl *Control) handleNewProxyResp(m msg.Message) {

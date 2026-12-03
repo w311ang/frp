@@ -79,7 +79,10 @@ func (c *messageConnector) Close() error {
 // defaultConnectorImpl is the default implementation of Connector for normal frpc.
 type defaultConnectorImpl struct {
 	ctx context.Context
-	cfg *v1.ClientCommonConfig
+	// cancel aborts dials still in progress when the connector is closed, so
+	// a work connection of an ended session is not delivered late.
+	cancel context.CancelFunc
+	cfg    *v1.ClientCommonConfig
 
 	muxSession *fmux.Session
 	quicConn   *quic.Conn
@@ -87,9 +90,11 @@ type defaultConnectorImpl struct {
 }
 
 func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
+	ctx, cancel := context.WithCancel(ctx)
 	return &defaultConnectorImpl{
-		ctx: ctx,
-		cfg: cfg,
+		ctx:    ctx,
+		cancel: cancel,
+		cfg:    cfg,
 	}
 }
 
@@ -254,6 +259,7 @@ func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 
 func (c *defaultConnectorImpl) Close() error {
 	c.closeOnce.Do(func() {
+		c.cancel()
 		if c.quicConn != nil {
 			_ = c.quicConn.CloseWithError(0, "")
 		}

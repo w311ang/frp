@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -342,13 +343,65 @@ func (cm *ControlManager) RegisterWorkConn(ctl *Control, conn *proxy.WorkConn) e
 	}
 }
 
+// Pooled work connections that break within quickBreakThreshold of joining
+// the pool count as quick breaks. After the first one in a row, replacements
+// are delayed with backoff up to quickBreakMaxDelay, so something that kills
+// every new connection right away cannot drive an endless reconnect loop. A
+// row ends once no quick break happened for quickBreakReset.
+var (
+	quickBreakThreshold = 5 * time.Second
+	quickBreakMaxDelay  = 20 * time.Second
+	quickBreakReset     = time.Minute
+)
+
 // onPooledWorkConnBroken is called by the idle watcher when a pooled work
-// connection breaks while waiting in the pool. Ask frpc for a replacement at
-// once so the pool stays full. It must not take ctl locks: it may run while
-// RegisterWorkConn holds lifecycleMu and waits for the watcher to exit.
-func (ctl *Control) onPooledWorkConnBroken() {
-	ctl.xl.Infof("pooled work connection broken while idle, requesting a replacement")
-	_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
+// connection breaks while waiting in the pool. Ask frpc for a replacement so
+// the pool stays full. It must not block or take lifecycleMu: it runs before
+// StopIdleWatch returns, which RegisterWorkConn calls holding lifecycleMu.
+func (ctl *Control) onPooledWorkConnBroken(pooled time.Duration) {
+	delay := ctl.replacementDelay(pooled)
+	if delay <= 0 {
+		ctl.xl.Infof("pooled work connection broken while idle, requesting a replacement")
+		_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
+		return
+	}
+
+	ctl.xl.Warnf("pooled work connection broken %v after joining the pool, requesting a replacement in %v",
+		pooled.Round(time.Millisecond), delay.Round(time.Millisecond))
+	go func() {
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
+		case <-ctl.doneCh:
+		}
+	}()
+}
+
+// replacementDelay returns how long to wait before replacing a pooled work
+// connection that broke after pooled time in the pool.
+func (ctl *Control) replacementDelay(pooled time.Duration) time.Duration {
+	if pooled >= quickBreakThreshold {
+		return 0
+	}
+	ctl.quickBreakMu.Lock()
+	defer ctl.quickBreakMu.Unlock()
+	now := time.Now()
+	if now.Sub(ctl.lastQuickBreak) > quickBreakReset {
+		ctl.quickBreaks = 0
+	}
+	ctl.lastQuickBreak = now
+	ctl.quickBreaks++
+	if ctl.quickBreaks == 1 {
+		return 0
+	}
+	delay := quickBreakMaxDelay
+	if shift := ctl.quickBreaks - 2; shift < 5 {
+		delay = min(time.Second<<shift, quickBreakMaxDelay)
+	}
+	// Spread replacements of connections that broke together.
+	return delay/2 + time.Duration(rand.Int64N(int64(delay)))
 }
 
 func (cm *ControlManager) Close() error {
@@ -448,6 +501,11 @@ type Control struct {
 	xl            *xlog.Logger
 	ctx           context.Context
 	doneCh        chan struct{}
+
+	// quick breaks of pooled work connections, see replacementDelay
+	quickBreakMu   sync.Mutex
+	quickBreaks    int
+	lastQuickBreak time.Time
 	serverMetrics metrics.ServerMetrics
 }
 

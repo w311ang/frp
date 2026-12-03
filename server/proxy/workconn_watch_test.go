@@ -42,7 +42,7 @@ func TestIdleWatchDetectsPeerClose(t *testing.T) {
 	wc, peer := newPipeWorkConn(t)
 	var calls atomic.Int32
 	broken := make(chan struct{})
-	wc.StartIdleWatch(func() {
+	wc.StartIdleWatch(func(time.Duration) {
 		if calls.Add(1) == 1 {
 			close(broken)
 		}
@@ -63,7 +63,7 @@ func TestIdleWatchDetectsPeerClose(t *testing.T) {
 func TestIdleWatchStopKeepsHealthyConnUsable(t *testing.T) {
 	wc, peer := newPipeWorkConn(t)
 	var calls atomic.Int32
-	wc.StartIdleWatch(func() { calls.Add(1) })
+	wc.StartIdleWatch(func(time.Duration) { calls.Add(1) })
 
 	time.Sleep(20 * time.Millisecond)
 	require.True(t, wc.StopIdleWatch())
@@ -92,7 +92,7 @@ func TestIdleWatchStopKeepsHealthyConnUsable(t *testing.T) {
 func TestIdleWatchUnexpectedDataMarksDead(t *testing.T) {
 	wc, peer := newPipeWorkConn(t)
 	broken := make(chan struct{})
-	wc.StartIdleWatch(func() { close(broken) })
+	wc.StartIdleWatch(func(time.Duration) { close(broken) })
 
 	// frpc never sends anything before StartWorkConn, so any byte means the
 	// connection is out of sync and must not be handed out.
@@ -133,7 +133,7 @@ func TestIdleWatchStopKeepsTLSConnUsable(t *testing.T) {
 	require.NoError(t, <-handshake)
 
 	wc := NewWorkConn(msg.NewConn(tlsServer, msg.NewV1ReadWriter(tlsServer)))
-	wc.StartIdleWatch(func() { t.Error("healthy TLS connection reported broken") })
+	wc.StartIdleWatch(func(time.Duration) { t.Error("healthy TLS connection reported broken") })
 	time.Sleep(20 * time.Millisecond)
 	require.True(t, wc.StopIdleWatch())
 
